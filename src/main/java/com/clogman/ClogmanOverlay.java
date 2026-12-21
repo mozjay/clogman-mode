@@ -32,8 +32,8 @@ public class ClogmanOverlay extends WidgetItemOverlay
     public void renderItemOverlay(Graphics2D graphics, int itemId, WidgetItem widgetItem)
     {
         // Non-standard worlds (PvP Arena, Deadman, etc.) hand out temporary or
-        // separate loadouts unrelated to the account's real unlocks - never dim there
-        if (plugin.isStandardWorld() && plugin.isItemLocked(itemId))
+        // separate loadouts unrelated to the account's real unlocks - only dim there if restrictAlternateWorlds is on
+        if (plugin.restrictionsActive() && plugin.isItemLocked(itemId))
         {
             Rectangle bounds = widgetItem.getCanvasBounds();
             if (bounds == null)

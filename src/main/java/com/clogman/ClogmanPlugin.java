@@ -73,7 +73,8 @@ public class ClogmanPlugin extends Plugin
     private static final int ADVENTURE_LOG_GROUP = 187;
     private static final int ADVENTURE_LOG_NEW_GROUP = 947;
 
-    // World types with their own collection log for the same character; never sync from these
+    // World types with their own collection log for the same character; the plugin does nothing on
+    // these unless restrictAlternateWorlds is on
     private static final EnumSet<WorldType> NON_STANDARD_WORLDS = EnumSet.of(
         WorldType.SEASONAL, WorldType.DEADMAN, WorldType.BETA_WORLD, WorldType.NOSAVE_MODE,
         WorldType.TOURNAMENT_WORLD, WorldType.QUEST_SPEEDRUNNING, WorldType.PVP_ARENA);
@@ -1257,7 +1258,7 @@ public class ClogmanPlugin extends Plugin
     @Subscribe
     public void onMenuEntryAdded(MenuEntryAdded event)
     {
-        if (!config.restrictItemUsage() || !isStandardWorld())
+        if (!config.restrictItemUsage() || !restrictionsActive())
         {
             return;
         }
@@ -1281,8 +1282,8 @@ public class ClogmanPlugin extends Plugin
     public void onMenuOptionClicked(MenuOptionClicked event)
     {
         // Non-standard worlds (PvP Arena, Deadman, etc.) hand out temporary or
-        // separate loadouts unrelated to the account's real unlocks - never restrict there
-        if (!isStandardWorld())
+        // separate loadouts unrelated to the account's real unlocks - only restrict there if restrictAlternateWorlds is on
+        if (!restrictionsActive())
         {
             return;
         }
@@ -1354,7 +1355,7 @@ public class ClogmanPlugin extends Plugin
     @Subscribe
     public void onGrandExchangeSearched(GrandExchangeSearched event)
     {
-        if (!config.restrictGrandExchange() || !isStandardWorld())
+        if (!config.restrictGrandExchange() || !restrictionsActive())
         {
             return;
         }
@@ -1742,8 +1743,9 @@ public class ClogmanPlugin extends Plugin
         if (event.getType() == ChatMessageType.GAMEMESSAGE)
         {
             String message = event.getMessage();
-            // Check for collection log unlock message
-            if (message.contains("New item added to your collection log:"))
+            // Check for collection log unlock message. On an alternate world it's that world's own
+            // log, so it only counts if restrictAlternateWorlds is on.
+            if (message.contains("New item added to your collection log:") && restrictionsActive())
             {
                 // Extract item name from message
                 int startIdx = message.indexOf(":") + 2;
@@ -1950,11 +1952,19 @@ public class ClogmanPlugin extends Plugin
         return Collections.disjoint(client.getWorldType(), NON_STANDARD_WORLDS);
     }
 
+    // Whether the plugin applies on the current world: always on standard worlds, and on alternate
+    // worlds only if restrictAlternateWorlds is on. There's one unlock list per account, so anything
+    // synced on an alternate world also counts on standard worlds.
+    boolean restrictionsActive()
+    {
+        return isStandardWorld() || config.restrictAlternateWorlds();
+    }
+
     // Whether the currently open collection log is the player's own, on a world where it should
     // be tracked at all - shared by both the item-capture and Search-toggle triggers.
     private boolean isOwnCollectionLogEligible()
     {
-        return !collectionLogReadOnly && isStandardWorld();
+        return !collectionLogReadOnly && restrictionsActive();
     }
 
     private void sendSyncMessage(int count)
