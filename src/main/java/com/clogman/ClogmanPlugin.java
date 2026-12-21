@@ -73,7 +73,8 @@ public class ClogmanPlugin extends Plugin
     private static final int ADVENTURE_LOG_GROUP = 187;
     private static final int ADVENTURE_LOG_NEW_GROUP = 947;
 
-    // World types with their own collection log for the same character; never sync from these
+    // World types with their own collection log for the same character; the plugin does nothing on
+    // these unless restrictAlternateWorlds is on
     private static final EnumSet<WorldType> NON_STANDARD_WORLDS = EnumSet.of(
         WorldType.SEASONAL, WorldType.DEADMAN, WorldType.BETA_WORLD, WorldType.NOSAVE_MODE,
         WorldType.TOURNAMENT_WORLD, WorldType.QUEST_SPEEDRUNNING, WorldType.PVP_ARENA);
@@ -159,6 +160,9 @@ public class ClogmanPlugin extends Plugin
 
     // Derived items by ID for quick lookups
     private Map<Integer, DerivedItem> derivedItemsById = new HashMap<>();
+
+    // First widget of the GE search result set last compacted, so the same set is never moved twice
+    private Widget lastCompactedGeResult;
 
     // Track collection log interface state
     private boolean collectionLogOpen = false;
@@ -1254,7 +1258,7 @@ public class ClogmanPlugin extends Plugin
     @Subscribe
     public void onMenuEntryAdded(MenuEntryAdded event)
     {
-        if (!config.restrictItemUsage() || !isStandardWorld())
+        if (!config.restrictItemUsage() || !restrictionsActive())
         {
             return;
         }
@@ -1278,8 +1282,8 @@ public class ClogmanPlugin extends Plugin
     public void onMenuOptionClicked(MenuOptionClicked event)
     {
         // Non-standard worlds (PvP Arena, Deadman, etc.) hand out temporary or
-        // separate loadouts unrelated to the account's real unlocks - never restrict there
-        if (!isStandardWorld())
+        // separate loadouts unrelated to the account's real unlocks - only restrict there if restrictAlternateWorlds is on
+        if (!restrictionsActive())
         {
             return;
         }
@@ -1351,7 +1355,7 @@ public class ClogmanPlugin extends Plugin
     @Subscribe
     public void onGrandExchangeSearched(GrandExchangeSearched event)
     {
-        if (!config.restrictGrandExchange() || !isStandardWorld())
+        if (!config.restrictGrandExchange() || !restrictionsActive())
         {
             return;
         }
@@ -1373,32 +1377,88 @@ public class ClogmanPlugin extends Plugin
         }
 
         Widget[] children = grandExchangeSearchResults.getDynamicChildren();
-        if (children == null)
+        if (children == null || children.length < 3)
         {
             return;
         }
 
-        // GE search results come in groups of 3: background, item sprite, item name
-        for (int i = 0; i < children.length; i += 3)
+        // Moving rows isn't idempotent the way hiding them is - never compact the same
+        // result set twice. The game rebuilds the children on every new search.
+        if (children[0] == lastCompactedGeResult)
         {
-            if (i + 2 >= children.length)
+            return;
+        }
+        lastCompactedGeResult = children[0];
+
+        // GE search results come in groups of 3: background, item sprite, item name
+        int slotCount = children.length / 3;
+
+        // Where each result slot sits, recorded before anything moves
+        int[] slotX = new int[slotCount];
+        int[] slotY = new int[slotCount];
+        for (int slot = 0; slot < slotCount; slot++)
+        {
+            Widget background = children[slot * 3];
+            slotX[slot] = background != null ? background.getOriginalX() : 0;
+            slotY[slot] = background != null ? background.getOriginalY() : 0;
+        }
+
+        // Hide locked results and slide each remaining one into the next free slot, so
+        // the list closes up instead of leaving gaps
+        int kept = 0;
+        for (int slot = 0; slot < slotCount; slot++)
+        {
+            int i = slot * 3;
+            Widget itemWidget = children[i + 2];
+            int itemId = itemWidget != null ? itemWidget.getItemId() : -1;
+
+            if (itemId > 0 && isItemLocked(itemId))
             {
-                break;
+                for (int j = i; j < i + 3; j++)
+                {
+                    if (children[j] != null)
+                    {
+                        children[j].setHidden(true);
+                    }
+                }
+                continue;
             }
 
-            Widget itemWidget = children[i + 2];
-            if (itemWidget != null)
+            int dx = slotX[kept] - slotX[slot];
+            int dy = slotY[kept] - slotY[slot];
+            if (dx != 0 || dy != 0)
             {
-                int itemId = itemWidget.getItemId();
-                if (itemId > 0 && isItemLocked(itemId))
+                // Shift all three widgets by the same amount to keep their layout
+                for (int j = i; j < i + 3; j++)
                 {
-                    // Hide locked items from search results
-                    children[i].setHidden(true);     // Background
-                    children[i + 1].setHidden(true); // Item sprite
-                    children[i + 2].setHidden(true); // Item name
+                    Widget widget = children[j];
+                    if (widget != null)
+                    {
+                        widget.setOriginalX(widget.getOriginalX() + dx);
+                        widget.setOriginalY(widget.getOriginalY() + dy);
+                        widget.revalidate();
+                    }
                 }
             }
+            kept++;
         }
+
+        if (kept == slotCount)
+        {
+            return;
+        }
+
+        // Shrink the scrollable area to the rows that are left, then redraw the scrollbar
+        Widget firstBackground = children[0];
+        int rowHeight = firstBackground != null ? firstBackground.getOriginalHeight() : 0;
+        int contentHeight = kept == 0 ? 0 : slotY[kept - 1] + rowHeight;
+        grandExchangeSearchResults.setScrollHeight(Math.min(grandExchangeSearchResults.getScrollHeight(), contentHeight));
+        grandExchangeSearchResults.setScrollY(0);
+        grandExchangeSearchResults.revalidateScroll();
+        client.runScript(ScriptID.UPDATE_SCROLLBAR,
+            net.runelite.api.gameval.InterfaceID.Chatbox.MES_LAYER_SCROLLBAR,
+            ComponentID.CHATBOX_GE_SEARCH_RESULTS,
+            0);
     }
 
     private void sendLockedMessage(String action, int itemId)
@@ -1683,8 +1743,9 @@ public class ClogmanPlugin extends Plugin
         if (event.getType() == ChatMessageType.GAMEMESSAGE)
         {
             String message = event.getMessage();
-            // Check for collection log unlock message
-            if (message.contains("New item added to your collection log:"))
+            // Check for collection log unlock message. On an alternate world it's that world's own
+            // log, so it only counts if restrictAlternateWorlds is on.
+            if (message.contains("New item added to your collection log:") && restrictionsActive())
             {
                 // Extract item name from message
                 int startIdx = message.indexOf(":") + 2;
@@ -1891,11 +1952,19 @@ public class ClogmanPlugin extends Plugin
         return Collections.disjoint(client.getWorldType(), NON_STANDARD_WORLDS);
     }
 
+    // Whether the plugin applies on the current world: always on standard worlds, and on alternate
+    // worlds only if restrictAlternateWorlds is on. There's one unlock list per account, so anything
+    // synced on an alternate world also counts on standard worlds.
+    boolean restrictionsActive()
+    {
+        return isStandardWorld() || config.restrictAlternateWorlds();
+    }
+
     // Whether the currently open collection log is the player's own, on a world where it should
     // be tracked at all - shared by both the item-capture and Search-toggle triggers.
     private boolean isOwnCollectionLogEligible()
     {
-        return !collectionLogReadOnly && isStandardWorld();
+        return !collectionLogReadOnly && restrictionsActive();
     }
 
     private void sendSyncMessage(int count)

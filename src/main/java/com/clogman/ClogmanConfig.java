@@ -81,6 +81,20 @@ public interface ClogmanConfig extends Config
         return true;
     }
 
+    @ConfigItem(
+        keyName = "restrictAlternateWorlds",
+        name = "Restrict on Alternate Worlds",
+        description = "Apply Clogman Mode on non-standard worlds (Deadman, Leagues, PvP Arena, Beta, etc.) "
+            + "too - by default the plugin does nothing there. There is one list of unlocks per "
+            + "account, so anything synced on those worlds also counts on standard worlds.",
+        section = restrictionsSection,
+        position = 3
+    )
+    default boolean restrictAlternateWorlds()
+    {
+        return false;
+    }
+
     // === UNLOCK RULES SECTION ===
     // These decide what counts as an unlock, and so what is locked at all.
     // Ticked always means "restrict", so the polarity matches the section
