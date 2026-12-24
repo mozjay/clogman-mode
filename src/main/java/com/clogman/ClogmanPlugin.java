@@ -6,6 +6,7 @@ import com.google.gson.annotations.SerializedName;
 import com.google.gson.reflect.TypeToken;
 import com.google.inject.Provides;
 import lombok.Getter;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.*;
 import net.runelite.api.events.*;
@@ -29,26 +30,25 @@ import net.runelite.client.ui.ClientToolbar;
 import net.runelite.client.ui.NavigationButton;
 import net.runelite.client.ui.overlay.OverlayManager;
 import net.runelite.client.util.ColorUtil;
+import net.runelite.client.util.Filepath;
 import net.runelite.client.util.ImageUtil;
 import net.runelite.client.util.Text;
 
 import javax.inject.Inject;
 import java.awt.image.BufferedImage;
 import java.awt.Color;
-import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.Reader;
 import java.io.Writer;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.lang.reflect.Type;
 import java.util.*;
 
 @Slf4j
 @PluginDescriptor(
     name = "Clogman Mode",
+    internalName = "clogman-mode",
     description = "Restricts item usage based on collection log unlocks and item dependencies",
     tags = {"collection", "log", "clog", "bronzeman", "restriction", "ironman"}
 )
@@ -68,6 +68,9 @@ public class ClogmanPlugin extends Plugin
     // Resets the collection log's tab view - closes the Search toggle back out after it's served
     // its purpose of making the client report every item
     private static final int COLLECTION_LOG_INIT_SCRIPT = 2240;
+
+    // How long to wait for an unlock to be told apart before asking the player to open their log (one minute)
+    private static final int SHARED_NAME_WAIT_TICKS = 100;
 
     // Player-owned house adventure log interfaces; a collection log opened from one may be another player's
     private static final int ADVENTURE_LOG_GROUP = 187;
@@ -152,8 +155,15 @@ public class ClogmanPlugin extends Plugin
     @Getter
     private Set<Integer> availableItems = new HashSet<>();
 
-    // Name to ID mapping for quick lookups (clog items)
-    private Map<String, Integer> itemNameToId = new HashMap<>();
+    // Primary IDs by lowercase name. Some names cover several log items, e.g. the graceful sets
+    private Map<String, Set<Integer>> clogIdsByName = new HashMap<>();
+
+    // Unlocks still waiting to be told apart from other log items with the same name
+    private final List<SharedNameUnlock> sharedNameUnlocks = new ArrayList<>();
+
+    // Primary IDs in the game's list of latest log items, as of the last game tick and the one before
+    private Set<Integer> latestLogItems = new HashSet<>();
+    private Set<Integer> previousLatestLogItems = new HashSet<>();
 
     // Map any clog item ID (including variants) to its primary ID
     private Map<Integer, Integer> clogIdToPrimaryId = new HashMap<>();
@@ -228,6 +238,7 @@ public class ClogmanPlugin extends Plugin
         manuallyAdded.clear();
         manuallyRemoved.clear();
         availableItems.clear();
+        sharedNameUnlocks.clear();
         panel = null;
         navButton = null;
         chatIconOffset = -1;
@@ -266,7 +277,7 @@ public class ClogmanPlugin extends Plugin
                             Integer primaryId = entry.getKey();
                             ClogItem clogItem = entry.getValue();
 
-                            itemNameToId.put(clogItem.name.toLowerCase(), primaryId);
+                            clogIdsByName.computeIfAbsent(clogItem.name.toLowerCase(), name -> new HashSet<>()).add(primaryId);
 
                             // Map all variant IDs to this primary ID
                             for (Integer variantId : clogItem.getAllIds())
@@ -373,7 +384,13 @@ public class ClogmanPlugin extends Plugin
             manuallyRemoved.clear();
             availableItems.clear();
             popupOverlay.clear();
+            sharedNameUnlocks.clear();
             loggingIn = false;
+        }
+        else if (event.getGameState() == GameState.HOPPING)
+        {
+            // The next world may have its own collection log
+            sharedNameUnlocks.clear();
         }
     }
 
@@ -716,13 +733,43 @@ public class ClogmanPlugin extends Plugin
     }
 
     /**
-     * Get a derived item's dependency sets under the current drop setting.
-     * Every caller must go through this so the "why is this locked" messages
-     * can't contradict what recalculateAvailableItems actually did.
+     * The log items a derived item needs for each of its routes that count under the current
+     * drop and shop settings, or an empty list if it's unrestricted. Every caller must go
+     * through this so the "why is this locked" messages can't contradict what
+     * recalculateAvailableItems actually did.
      */
     public List<List<Integer>> getEffectiveDependencies(DerivedItem derived)
     {
-        return derived.getEffectiveDependencies(!config.restrictDropObtainable());
+        List<List<Integer>> options = new ArrayList<>();
+        for (Route route : derived.getRoutes())
+        {
+            if (!isRouteAllowed(route))
+            {
+                continue;
+            }
+            if (route.getNeeds().isEmpty())
+            {
+                return Collections.emptyList();
+            }
+            options.add(route.getNeeds());
+        }
+
+        // With drops or shops allowed, one route can need everything another does and more
+        List<List<Integer>> best = new ArrayList<>();
+        for (List<Integer> option : options)
+        {
+            boolean beaten = options.stream().anyMatch(other -> other.size() < option.size() && option.containsAll(other));
+            if (!beaten && !best.contains(option))
+            {
+                best.add(option);
+            }
+        }
+        return best;
+    }
+
+    boolean isRouteAllowed(Route route)
+    {
+        return !(route.drop && config.restrictDropObtainable()) && !(route.shop && config.restrictShopBuyable());
     }
 
     /**
@@ -1030,10 +1077,20 @@ public class ClogmanPlugin extends Plugin
     // === EXPORT / IMPORT ===
 
     /**
+     * The plugin's own folder, which the export and import dialogs open in
+     */
+    public Filepath getExportDirectory() throws IOException
+    {
+        Filepath directory = getPluginDirectory();
+        directory.createDirectories();
+        return directory;
+    }
+
+    /**
      * Writes the unlock state to a file as item ID -> name maps. IDs are what import reads;
      * names are only there for humans. Nothing about the account goes in.
      */
-    public void writeExport(File file) throws IOException
+    public void writeExport(Filepath file) throws IOException
     {
         Set<Integer> real = new HashSet<>(unlockedClogItems);
         real.removeAll(manuallyAdded);
@@ -1044,7 +1101,7 @@ public class ClogmanPlugin extends Plugin
         export.manualUnlocks = names(manuallyAdded);
         export.manualLocks = names(manuallyRemoved);
 
-        try (Writer writer = Files.newBufferedWriter(file.toPath(), StandardCharsets.UTF_8))
+        try (Writer writer = file.openBufferedWriter())
         {
             gson.newBuilder().setPrettyPrinting().create().toJson(export, writer);
         }
@@ -1068,10 +1125,10 @@ public class ClogmanPlugin extends Plugin
         return sorted;
     }
 
-    public Export readExport(File file) throws IOException
+    public Export readExport(Filepath file) throws IOException
     {
         Export export;
-        try (Reader reader = Files.newBufferedReader(file.toPath(), StandardCharsets.UTF_8))
+        try (Reader reader = file.openBufferedReader())
         {
             export = gson.fromJson(reader, Export.class);
         }
@@ -1751,16 +1808,7 @@ public class ClogmanPlugin extends Plugin
                 int startIdx = message.indexOf(":") + 2;
                 String itemName = Text.removeTags(message.substring(startIdx)).trim();
 
-                // Find and unlock the item
-                Integer itemId = itemNameToId.get(itemName.toLowerCase());
-                if (itemId != null)
-                {
-                    unlockItem(itemId, false);
-                }
-                else
-                {
-                    log.warn("Could not find item ID for unlocked item: {}", itemName);
-                }
+                unlockByName(itemName);
             }
             return;
         }
@@ -1810,6 +1858,95 @@ public class ClogmanPlugin extends Plugin
     }
 
     /**
+     * Unlocks the log item named in a "New item added" message. If several share the name,
+     * onGameTick works out which one it was.
+     */
+    private void unlockByName(String itemName)
+    {
+        Set<Integer> matches = clogIdsByName.getOrDefault(itemName.toLowerCase(), Collections.emptySet());
+        if (matches.isEmpty())
+        {
+            log.warn("Could not find item ID for unlocked item: {}", itemName);
+        }
+        else if (matches.size() == 1)
+        {
+            unlockItem(matches.iterator().next(), false);
+        }
+        else
+        {
+            // It can't be one that was already in the log. The list can update just before the message,
+            // so items that only appeared there last tick still count.
+            Set<Integer> candidates = new HashSet<>(matches);
+            candidates.removeIf(id -> previousLatestLogItems.contains(id)
+                || (unlockedClogItems.contains(id) && !manuallyAdded.contains(id)));
+            if (!candidates.isEmpty())
+            {
+                sharedNameUnlocks.add(new SharedNameUnlock(itemName, candidates));
+            }
+        }
+    }
+
+    @Subscribe
+    public void onGameTick(GameTick event)
+    {
+        previousLatestLogItems = latestLogItems;
+        latestLogItems = new HashSet<>();
+        // The varps in between hold the dates, hence the step of 2
+        for (int varp = VarPlayerID.COLLECTION_OVERVIEW_LAST_ITEM0; varp <= VarPlayerID.COLLECTION_OVERVIEW_LAST_ITEM11; varp += 2)
+        {
+            Integer itemId = clogIdToPrimaryId.get(client.getVarpValue(varp));
+            if (itemId != null)
+            {
+                latestLogItems.add(itemId);
+            }
+        }
+
+        sharedNameUnlocks.removeIf(this::resolveSharedName);
+    }
+
+    /**
+     * Unlocks the item once it shows up in the game's list of latest log items, which seems to wait
+     * for open dialogues. Returns true when there's nothing left to wait for.
+     */
+    private boolean resolveSharedName(SharedNameUnlock unlock)
+    {
+        for (int itemId : unlock.candidates)
+        {
+            if (latestLogItems.contains(itemId))
+            {
+                // Another unlock with the same name must be a different item
+                sharedNameUnlocks.forEach(other -> other.candidates.remove(itemId));
+                unlockItem(itemId, false);
+                return true;
+            }
+        }
+
+        if (++unlock.ticksWaited < SHARED_NAME_WAIT_TICKS)
+        {
+            return false;
+        }
+
+        log.warn("Could not tell which {} was unlocked", unlock.itemName);
+        sendSharedNameReminder(unlock.itemName);
+        return true;
+    }
+
+    private void sendSharedNameReminder(String itemName)
+    {
+        String message = new ChatMessageBuilder()
+            .append(ChatColorType.HIGHLIGHT)
+            .append("Clogman: ")
+            .append(ChatColorType.NORMAL)
+            .append("Several log items are called " + itemName + ". Open your Collection Log to sync the right one.")
+            .build();
+
+        chatMessageManager.queue(QueuedMessage.builder()
+            .type(ChatMessageType.CONSOLE)
+            .runeLiteFormattedMessage(message)
+            .build());
+    }
+
+    /**
      * Applies the obtained items the collection log reported when it was opened. Only ever adds
      * unlocks: anything the log doesn't show stays as it is, so a manual lock or a partial burst
      * can't remove a confirmed unlock.
@@ -1843,6 +1980,9 @@ public class ClogmanPlugin extends Plugin
         {
             log.warn("Collection log sync: {} reported item ID(s) not in clog_restrictions.json: {}", unmapped.size(), unmapped);
         }
+
+        // The log has already settled these
+        sharedNameUnlocks.removeIf(unlock -> !Collections.disjoint(unlock.candidates, obtained));
 
         List<String> newUnlocks = new ArrayList<>();
         int confirmedManual = 0;
@@ -2052,6 +2192,14 @@ public class ClogmanPlugin extends Plugin
         public int skippedLocked;  // Unlocks skipped because the item is locked here
     }
 
+    @RequiredArgsConstructor
+    private static class SharedNameUnlock
+    {
+        private final String itemName;
+        private final Set<Integer> candidates;  // Log items it could be
+        private int ticksWaited;
+    }
+
     public static class ClogItem
     {
         public String name;
@@ -2096,12 +2244,7 @@ public class ClogmanPlugin extends Plugin
         public String name;
         @SerializedName("item_ids")
         public List<Integer> itemIds;  // All valid item IDs for this derived item
-        @SerializedName("clog_dependencies")
-        public List<List<Integer>> clogDependencies;  // Outer list: OR, Inner list: AND)
-        @SerializedName("clog_dependencies_drop_free")
-        public List<List<Integer>> clogDependenciesDropFree;  // Optional: deps when drop-obtainable items count as free
-        @SerializedName("drop_obtainable")
-        public boolean dropObtainable;  // Optional: this item drops directly from something
+        public List<Route> routes;  // Every way to get it; any one is enough
 
         /**
          * Get all valid item IDs for this derived item.
@@ -2111,41 +2254,25 @@ public class ClogmanPlugin extends Plugin
             return itemIds != null ? itemIds : java.util.Collections.emptyList();
         }
 
-        /**
-         * Get clog dependency sets
-         * Returns empty list if no dependencies.
-         */
-        public List<List<Integer>> getClogDependencies()
+        public List<Route> getRoutes()
         {
-            return clogDependencies != null ? clogDependencies : java.util.Collections.emptyList();
+            return routes != null ? routes : java.util.Collections.emptyList();
         }
+    }
 
-        /**
-         * Whether this item drops directly from a monster or reward, rather
-         * than only being craftable.
-         */
-        public boolean isDropObtainable()
-        {
-            return dropObtainable;
-        }
+    /**
+     * One way to get a derived item. It needs every log item listed, and only counts if the
+     * settings allow the drop or shop it uses.
+     */
+    public static class Route
+    {
+        public List<Integer> needs;  // Optional: absent if the drop or shop is enough
+        public boolean drop;  // Optional: the item, or something it's made from, is a drop
+        public boolean shop;  // Optional: the same, but sold in a shop
 
-        /**
-         * Get the dependency sets that apply under the current drop setting.
-         *
-         * The generated data ships two answers because the plugin has no recipe
-         * graph of its own: it can't work out that freeing Splitbark body also
-         * frees Bloodbark body. An absent drop-free list means the answer is
-         * unchanged; an empty one means the item is unrestricted.
-         *
-         * Returns empty list if the item is unrestricted.
-         */
-        public List<List<Integer>> getEffectiveDependencies(boolean dropsAreFree)
+        public List<Integer> getNeeds()
         {
-            if (dropsAreFree && clogDependenciesDropFree != null)
-            {
-                return clogDependenciesDropFree;
-            }
-            return getClogDependencies();
+            return needs != null ? needs : java.util.Collections.emptyList();
         }
     }
 }

@@ -252,22 +252,23 @@ class ClogmanLookupPanel extends JPanel
             return;
         }
 
-        if (!entry.derived.isDropObtainable())
+        List<ClogmanPlugin.Route> routes = entry.derived.getRoutes();
+        if (routes.stream().anyMatch(route -> route.drop))
         {
-            return;
+            detail.add(section("Also drops, or is made from a drop"));
+        }
+        if (routes.stream().anyMatch(route -> route.shop))
+        {
+            detail.add(section("Also sold in a shop, or made from something that is"));
         }
 
-        detail.add(section("Also drops directly"));
-
-        // Worth calling out only in the non-obvious case: the drop setting is
-        // off, yet this item is still restricted because the drop itself is
-        // gated (the shade chest only drops a runescroll once you have read
-        // the matching book).
-        if (!plugin.getConfig().restrictDropObtainable()
+        // Worth calling out only in the non-obvious case: a drop or shop counts
+        // under the current settings, yet the item still needs something else
+        // (Bloodbark body needs its runescroll even if Splitbark body is free)
+        if (routes.stream().anyMatch(route -> (route.drop || route.shop) && plugin.isRouteAllowed(route))
             && !plugin.getEffectiveDependencies(entry.derived).isEmpty())
         {
-            detail.add(wrapped("This drop is itself gated by the requirements below.",
-                ColorScheme.LIGHT_GRAY_COLOR));
+            detail.add(wrapped("The requirements below still apply.", ColorScheme.LIGHT_GRAY_COLOR));
         }
     }
 
@@ -372,9 +373,13 @@ class ClogmanLookupPanel extends JPanel
     {
         if (entry.clog == null)
         {
-            if (plugin.getEffectiveDependencies(entry.derived).isEmpty())
+            for (ClogmanPlugin.Route route : entry.derived.getRoutes())
             {
-                return "Made from collection log items, but also drops directly";
+                if (route.getNeeds().isEmpty() && plugin.isRouteAllowed(route))
+                {
+                    return "Made from collection log items, unlocked by the "
+                        + (route.shop ? "Shop-Buyable" : "Drop-Obtainable") + " rule";
+                }
             }
             return "Made from collection log items";
         }

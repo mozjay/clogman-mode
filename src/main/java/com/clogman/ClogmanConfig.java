@@ -127,7 +127,7 @@ public interface ClogmanConfig extends Config
     @ConfigItem(
         keyName = "restrictShopBuyable",
         name = "Shop-Buyable",
-        description = "Restrict collection log items sold in shops, e.g. Uncut onyx for tokkul",
+        description = "Restrict items sold in shops, e.g. Uncut onyx or Onyx bolt tips for tokkul",
         section = unlockRulesSection,
         position = 2
     )
