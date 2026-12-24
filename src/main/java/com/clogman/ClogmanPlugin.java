@@ -30,26 +30,25 @@ import net.runelite.client.ui.ClientToolbar;
 import net.runelite.client.ui.NavigationButton;
 import net.runelite.client.ui.overlay.OverlayManager;
 import net.runelite.client.util.ColorUtil;
+import net.runelite.client.util.Filepath;
 import net.runelite.client.util.ImageUtil;
 import net.runelite.client.util.Text;
 
 import javax.inject.Inject;
 import java.awt.image.BufferedImage;
 import java.awt.Color;
-import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.Reader;
 import java.io.Writer;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.lang.reflect.Type;
 import java.util.*;
 
 @Slf4j
 @PluginDescriptor(
     name = "Clogman Mode",
+    internalName = "clogman-mode",
     description = "Restricts item usage based on collection log unlocks and item dependencies",
     tags = {"collection", "log", "clog", "bronzeman", "restriction", "ironman"}
 )
@@ -1078,10 +1077,20 @@ public class ClogmanPlugin extends Plugin
     // === EXPORT / IMPORT ===
 
     /**
+     * The plugin's own folder, which the export and import dialogs open in
+     */
+    public Filepath getExportDirectory() throws IOException
+    {
+        Filepath directory = getPluginDirectory();
+        directory.createDirectories();
+        return directory;
+    }
+
+    /**
      * Writes the unlock state to a file as item ID -> name maps. IDs are what import reads;
      * names are only there for humans. Nothing about the account goes in.
      */
-    public void writeExport(File file) throws IOException
+    public void writeExport(Filepath file) throws IOException
     {
         Set<Integer> real = new HashSet<>(unlockedClogItems);
         real.removeAll(manuallyAdded);
@@ -1092,7 +1101,7 @@ public class ClogmanPlugin extends Plugin
         export.manualUnlocks = names(manuallyAdded);
         export.manualLocks = names(manuallyRemoved);
 
-        try (Writer writer = Files.newBufferedWriter(file.toPath(), StandardCharsets.UTF_8))
+        try (Writer writer = file.openBufferedWriter())
         {
             gson.newBuilder().setPrettyPrinting().create().toJson(export, writer);
         }
@@ -1116,10 +1125,10 @@ public class ClogmanPlugin extends Plugin
         return sorted;
     }
 
-    public Export readExport(File file) throws IOException
+    public Export readExport(Filepath file) throws IOException
     {
         Export export;
-        try (Reader reader = Files.newBufferedReader(file.toPath(), StandardCharsets.UTF_8))
+        try (Reader reader = file.openBufferedReader())
         {
             export = gson.fromJson(reader, Export.class);
         }
