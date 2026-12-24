@@ -3,7 +3,6 @@ package com.clogman;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
 import net.runelite.api.widgets.ComponentID;
-import net.runelite.client.RuneLite;
 import net.runelite.client.callback.ClientThread;
 import net.runelite.client.game.ItemManager;
 import net.runelite.client.game.chatbox.ChatboxItemSearch;
@@ -13,16 +12,15 @@ import net.runelite.client.ui.PluginPanel;
 import net.runelite.client.ui.components.IconTextField;
 import net.runelite.client.ui.components.materialtabs.MaterialTab;
 import net.runelite.client.ui.components.materialtabs.MaterialTabGroup;
+import net.runelite.client.util.Filepath;
 
 import javax.inject.Inject;
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
-import javax.swing.filechooser.FileNameExtensionFilter;
 import java.awt.*;
 import java.awt.image.BufferedImage;
-import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -499,12 +497,12 @@ public class ClogmanPanel extends PluginPanel
         return false;
     }
 
-    private JFileChooser jsonChooser(String title)
+    private Filepath.Chooser jsonChooser(String title) throws IOException
     {
-        JFileChooser chooser = new JFileChooser(RuneLite.RUNELITE_DIR);
-        chooser.setDialogTitle(title);
-        chooser.setFileFilter(new FileNameExtensionFilter("JSON files", "json"));
-        return chooser;
+        return new Filepath.Chooser()
+            .setCurrentDirectory(plugin.getExportDirectory())
+            .setDialogTitle(title)
+            .addExtensionFilter("JSON files", "json");
     }
 
     private void onExport()
@@ -514,32 +512,31 @@ public class ClogmanPanel extends PluginPanel
             return;
         }
 
-        JFileChooser chooser = jsonChooser("Export unlocks");
-        chooser.setSelectedFile(new File(RuneLite.RUNELITE_DIR, "clogman-unlocks.json"));
-        if (chooser.showSaveDialog(this) != JFileChooser.APPROVE_OPTION)
-        {
-            return;
-        }
-
-        File file = chooser.getSelectedFile();
-        if (!file.getName().toLowerCase().endsWith(".json"))
-        {
-            file = new File(file.getParentFile(), file.getName() + ".json");
-        }
-        if (file.exists() && JOptionPane.showConfirmDialog(this,
-            file.getName() + " already exists. Overwrite?",
-            "Confirm Overwrite",
-            JOptionPane.YES_NO_OPTION,
-            JOptionPane.WARNING_MESSAGE) != JOptionPane.YES_OPTION)
-        {
-            return;
-        }
-
         try
         {
+            List<Filepath> files = jsonChooser("Export unlocks")
+                .setIsSave()
+                .setFileName("clogman-unlocks.json")
+                .setDefaultExtension("json")
+                .showDialog(this);
+            if (files == null)
+            {
+                return;
+            }
+
+            Filepath file = files.get(0);
+            if (file.exists() && JOptionPane.showConfirmDialog(this,
+                file.getFileName() + " already exists. Overwrite?",
+                "Confirm Overwrite",
+                JOptionPane.YES_NO_OPTION,
+                JOptionPane.WARNING_MESSAGE) != JOptionPane.YES_OPTION)
+            {
+                return;
+            }
+
             plugin.writeExport(file);
             JOptionPane.showMessageDialog(this,
-                "Exported unlocks to " + file.getName(),
+                "Exported unlocks to " + file.getFileName(),
                 "Export Complete",
                 JOptionPane.INFORMATION_MESSAGE);
         }
@@ -559,16 +556,15 @@ public class ClogmanPanel extends PluginPanel
             return;
         }
 
-        JFileChooser chooser = jsonChooser("Import unlocks");
-        if (chooser.showOpenDialog(this) != JFileChooser.APPROVE_OPTION)
-        {
-            return;
-        }
-
         ClogmanPlugin.Export export;
         try
         {
-            export = plugin.readExport(chooser.getSelectedFile());
+            List<Filepath> files = jsonChooser("Import unlocks").showDialog(this);
+            if (files == null)
+            {
+                return;
+            }
+            export = plugin.readExport(files.get(0));
         }
         catch (IOException e)
         {
